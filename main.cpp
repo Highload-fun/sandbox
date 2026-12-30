@@ -542,27 +542,11 @@ static int _execute(void *arg) {
     if (setdomainname(sandbox_domain, sizeof(sandbox_domain) - 1))
         fatal_errno("cannot set domainname");
 
-    if (opts->sync_fd >= 0) {
-        if (send_byte(opts->sync_fd, 'R') != 1)
-            fatal_errno("cannot signal parent ready");
-
-        char sig = 0;
-        if (recv_byte(opts->sync_fd, &sig) != 1)
-            _exit(EXIT_FAILURE);
-        close(opts->sync_fd);
-
-        if (unshare(CLONE_NEWCGROUP))
-            fatal_errno("cannot unshare cgroup namespace");
-    }
-
     if (setgroups(0, nullptr))
         fatal_errno("cannot drop supplementary groups");
 
     if (setgid(NOBODY_UID))
         fatal_errno("cannot set GID");
-
-    if (setuid(NOBODY_UID))
-        fatal_errno("cannot set UID");
 
     // Prevent privilege escalation via SUID binaries (fix: missing CLONE_NEWUSER)
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))
@@ -570,8 +554,28 @@ static int _execute(void *arg) {
 
     install_seccomp_filter();
 
-    // Close leaked file descriptors (fix: FD leak into sandbox)
-    syscall(SYS_close_range, 3, ~0U, 0);
+    if (opts->sync_fd >= 0) {
+        if (opts->sync_fd > 3)
+            syscall(SYS_close_range, 3, static_cast<unsigned int>(opts->sync_fd - 1), 0);
+        syscall(SYS_close_range, static_cast<unsigned int>(opts->sync_fd + 1), ~0U, 0);
+
+        char sig = 0;
+        if (send_byte(opts->sync_fd, 'R') != 1)
+            fatal_errno("cannot signal parent ready");
+
+        if (recv_byte(opts->sync_fd, &sig) != 1)
+            _exit(EXIT_FAILURE);
+        // sync_fd has SOCK_CLOEXEC and is closed automatically by execve().
+
+        if (unshare(CLONE_NEWCGROUP))
+            fatal_errno("cannot unshare cgroup namespace");
+    } else {
+        // Close leaked file descriptors (fix: FD leak into sandbox)
+        syscall(SYS_close_range, 3, ~0U, 0);
+    }
+
+    if (setuid(NOBODY_UID))
+        fatal_errno("cannot set UID");
 
     execve(opts->bin_path.c_str(), opts->args.data(), opts->env.data());
     fatal("cannot run file: " + std::string(strerror(errno)));
