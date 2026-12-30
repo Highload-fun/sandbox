@@ -21,6 +21,7 @@
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <fcntl.h>
 #include <grp.h>            // setgroups
 #include <mntent.h>
@@ -50,6 +51,7 @@ struct exe_opts {
     const std::vector<char *> &args;
     const std::vector<char *> &env;
     const fs::path &exec_dir;
+    const int sync_fd;
 };
 
 static volatile sig_atomic_t got_signal = 0;
@@ -485,6 +487,22 @@ static void install_seccomp_filter() {
         fatal_errno("cannot install seccomp filter");
 }
 
+static ssize_t send_byte(int fd, char b) {
+    ssize_t n;
+    do {
+        n = send(fd, &b, 1, MSG_NOSIGNAL);
+    } while (n == -1 && errno == EINTR);
+    return n;
+}
+
+static ssize_t recv_byte(int fd, char *b) {
+    ssize_t n;
+    do {
+        n = recv(fd, b, 1, 0);
+    } while (n == -1 && errno == EINTR);
+    return n;
+}
+
 static int _execute(void *arg) {
     auto *opts = static_cast<exe_opts *>(arg);
 
@@ -530,17 +548,34 @@ static int _execute(void *arg) {
     if (setgid(NOBODY_UID))
         fatal_errno("cannot set GID");
 
-    if (setuid(NOBODY_UID))
-        fatal_errno("cannot set UID");
-
     // Prevent privilege escalation via SUID binaries (fix: missing CLONE_NEWUSER)
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))
         fatal_errno("cannot set no_new_privs");
 
     install_seccomp_filter();
 
-    // Close leaked file descriptors (fix: FD leak into sandbox)
-    syscall(SYS_close_range, 3, ~0U, 0);
+    if (opts->sync_fd >= 0) {
+        if (opts->sync_fd > 3)
+            syscall(SYS_close_range, 3, static_cast<unsigned int>(opts->sync_fd - 1), 0);
+        syscall(SYS_close_range, static_cast<unsigned int>(opts->sync_fd + 1), ~0U, 0);
+
+        char sig = 0;
+        if (send_byte(opts->sync_fd, 'R') != 1)
+            fatal_errno("cannot signal parent ready");
+
+        if (recv_byte(opts->sync_fd, &sig) != 1)
+            _exit(EXIT_FAILURE);
+        // sync_fd has SOCK_CLOEXEC and is closed automatically by execve().
+
+        if (unshare(CLONE_NEWCGROUP))
+            fatal_errno("cannot unshare cgroup namespace");
+    } else {
+        // Close leaked file descriptors (fix: FD leak into sandbox)
+        syscall(SYS_close_range, 3, ~0U, 0);
+    }
+
+    if (setuid(NOBODY_UID))
+        fatal_errno("cannot set UID");
 
     execve(opts->bin_path.c_str(), opts->args.data(), opts->env.data());
     fatal("cannot run file: " + std::string(strerror(errno)));
@@ -598,61 +633,74 @@ int execute(const fs::path &bin, const std::vector<char *> &args, const std::vec
     if (mem_limit && cgroup_name.empty())
         fatal("cannot set memory limit without cgroup name");
 
-    exe_opts opts{bin, args, env, exec_dir};
-
-    int cgroup_fd = -1;
+    int ns_fds[4] = {-1, -1, -1, -1};
+    int sync_sv[2] = {-1, -1};
     if (!cgroup_name.empty()) {
         sandbox_cgroup = create_cgroup(cgroup_name, cpu_set, mem_limit);
-
-        // Open the cgroup directory as an fd so clone3(CLONE_INTO_CGROUP) can
-        // place the child directly into it without the parent ever joining.
-        // Previously the parent was attached via cgroup_attach_task and then
-        // moved back to the root cgroup after clone(). Between the chown of
-        // cgroup.kill and the post-clone detach, the caller could write "1"
-        // to cgroup.kill and SIGKILL the parent too - SIGKILL bypasses
-        // atexit/clean(), leaving sandbox bind-mounts (/usr/lib, /lib,
-        // /usr/libexec) leaked under /tmp/<sandbox>/. A later cleanup that
-        // walked into one of those orphaned mounts deleted host /usr/lib.
-        // CLONE_INTO_CGROUP closes that race entirely: parent never enters
-        // the per-run cgroup, so cgroup.kill cannot reach it.
-        auto cgroup_path = fs::path("/sys/fs/cgroup") / cgroup_name;
-        cgroup_fd = open(cgroup_path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        if (cgroup_fd < 0)
-            fatal_errno("cannot open cgroup as fd for CLONE_INTO_CGROUP");
+        if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sync_sv))
+            fatal_errno("cannot create cgroup sync socketpair");
     }
+
+    exe_opts opts{bin, args, env, exec_dir, sync_sv[1]};
 
     // Create minimal device nodes before clone (fix: devtmpfs exposes all devices)
     create_dev_nodes();
 
-    // clone3() handles fork-style child stack via COW; no need for explicit
-    // mmap'd stack like clone() required.
+    // Defer cgroup attach until child finishes filesystem/mount bootstrap; parent
+    // still never enters the per-run cgroup, preserving cgroup.kill safety.
     struct clone_args cl_args = {};
     cl_args.flags = static_cast<uint64_t>(static_cast<uint32_t>(flags)) & ~0xffULL;
     cl_args.exit_signal = static_cast<uint64_t>(flags) & 0xff;
-    if (cgroup_fd >= 0) {
-        cl_args.flags |= CLONE_INTO_CGROUP;
-        cl_args.cgroup = static_cast<uint64_t>(cgroup_fd);
-    }
+    if (!cgroup_name.empty())
+        cl_args.flags &= ~static_cast<uint64_t>(CLONE_NEWCGROUP);
 
     pid = syscall(SYS_clone3, &cl_args, sizeof(cl_args));
     if (pid == -1)
         fatal_errno("clone3 failed");
     if (pid == 0) {
+        if (sync_sv[0] >= 0)
+            close(sync_sv[0]);
         // Child - never returns; either execs or _exit's
         _exit(_execute(&opts));
     }
 
-    if (cgroup_fd >= 0)
-        close(cgroup_fd);
-
-    // Now safe to delegate cgroup.kill to the caller. The parent is NOT in
-    // the per-run cgroup, so writing "1" to cgroup.kill from outside will
-    // only kill the child (and its descendants) - the parent stays alive to
-    // run clean() and unmount bind-mounts.
     if (!cgroup_name.empty()) {
-        auto kill_path = fs::path("/sys/fs/cgroup") / cgroup_name / "cgroup.kill";
-        if (chown(kill_path.c_str(), caller_uid, caller_gid))
-            fatal_errno("cannot chown cgroup.kill");
+        close(sync_sv[1]);
+
+        char sig = 0;
+        ssize_t n = recv_byte(sync_sv[0], &sig);
+        if (n < 0)
+            fatal_errno("cannot receive child ready");
+
+        if (n == 1) {
+            auto procs_path = fs::path("/sys/fs/cgroup") / cgroup_name / "cgroup.procs";
+            int pfd = open(procs_path.c_str(), O_WRONLY | O_CLOEXEC);
+            if (pfd < 0)
+                fatal_errno("cannot open cgroup.procs");
+            std::string pid_str = std::to_string(pid) + "\n";
+            if (write(pfd, pid_str.data(), pid_str.size()) != static_cast<ssize_t>(pid_str.size()))
+                fatal_errno("cannot attach child to cgroup.procs");
+            close(pfd);
+
+            // Safe to delegate cgroup.kill: parent is NOT in the per-run cgroup.
+            auto kill_path = fs::path("/sys/fs/cgroup") / cgroup_name / "cgroup.kill";
+            if (chown(kill_path.c_str(), caller_uid, caller_gid))
+                fatal_errno("cannot chown cgroup.kill");
+
+            // Pin child namespaces across waitpid() + save_usage_stat() so child
+            // do_exit() drops refcounts 2->1 instead of billing /proc unmount and
+            // mnt/net/ipc/uts namespace teardown to the user program's cpu.stat.
+            static const char *ns_names[4] = {"mnt", "net", "ipc", "uts"};
+            for (int k = 0; k < 4; ++k) {
+                std::string ns_path = "/proc/" + std::to_string(pid) + "/ns/" + ns_names[k];
+                ns_fds[k] = open(ns_path.c_str(), O_RDONLY | O_CLOEXEC);
+            }
+
+            if (send_byte(sync_sv[0], 'G') != 1 && errno != EPIPE && errno != ECONNRESET)
+                fatal_errno("cannot signal child go");
+        }
+
+        close(sync_sv[0]);
     }
 
     // Handle EINTR from signal handler (fix: signal handler race condition)
@@ -665,6 +713,11 @@ int execute(const fs::path &bin, const std::vector<char *> &args, const std::vec
 
     if (!usage_stat_file.empty())
         save_usage_stat(usage_stat_file, cgroup_name);
+
+    for (int nfd : ns_fds) {
+        if (nfd >= 0)
+            close(nfd);
+    }
 
     clean();
 
