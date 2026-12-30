@@ -1188,35 +1188,11 @@ static int _execute(void *arg) {
     if (setdomainname(sandbox_domain, sizeof(sandbox_domain) - 1))
         fatal_errno("cannot set domainname");
 
-    if (opts->sync_fd >= 0) {
-        if (send_byte(opts->sync_fd, 'R') != 1)
-            fatal_errno("cannot signal parent ready");
-
-        char sig = 0;
-        if (recv_byte(opts->sync_fd, &sig) != 1)
-            _exit(EXIT_FAILURE);
-        close(opts->sync_fd);
-
-        if (unshare(CLONE_NEWCGROUP))
-            fatal_errno("cannot unshare cgroup namespace");
-    }
-
     if (setgroups(0, nullptr))
         fatal_errno("cannot drop supplementary groups");
 
     if (setgid(opts->uid))
         fatal_errno("cannot set GID");
-
-    if (setuid(opts->uid))
-        fatal_errno("cannot set UID");
-
-    // Fail closed unless every UID and GID is the sandbox's and no supplementary group is left
-    uid_t ruid, euid, suid;
-    gid_t rgid, egid, sgid;
-    if (getresuid(&ruid, &euid, &suid) || getresgid(&rgid, &egid, &sgid) || getgroups(0, nullptr) != 0 ||
-        ruid != opts->uid || euid != opts->uid || suid != opts->uid ||
-        rgid != opts->uid || egid != opts->uid || sgid != opts->uid)
-        fatal("cannot verify the dropped UID and GID");
 
     // Prevent privilege escalation via SUID binaries (fix: missing CLONE_NEWUSER)
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))
@@ -1239,9 +1215,35 @@ static int _execute(void *arg) {
     if (setrlimit(RLIMIT_NOFILE, &caller_nofile))
         fatal_errno("cannot restore the open file limit");
 
-    // Close leaked file descriptors (fix: FD leak into sandbox); a kernel without close_range is refused
-    if (syscall(SYS_close_range, 3, ~0U, 0))
+    // Close leaked file descriptors (fix: FD leak into sandbox); a kernel without close_range is refused.
+    // The sync socket is SOCK_CLOEXEC: execve closes it.
+    if (opts->sync_fd >= 0) {
+        if ((opts->sync_fd > 3 && syscall(SYS_close_range, 3, static_cast<unsigned int>(opts->sync_fd - 1), 0)) ||
+            syscall(SYS_close_range, static_cast<unsigned int>(opts->sync_fd + 1), ~0U, 0))
+            fatal_errno("cannot close inherited file descriptors");
+
+        char sig = 0;
+        if (send_byte(opts->sync_fd, 'R') != 1)
+            fatal_errno("cannot signal parent ready");
+        if (recv_byte(opts->sync_fd, &sig) != 1)
+            _exit(EXIT_FAILURE);
+
+        if (unshare(CLONE_NEWCGROUP))
+            fatal_errno("cannot unshare cgroup namespace");
+    } else if (syscall(SYS_close_range, 3, ~0U, 0)) {
         fatal_errno("cannot close inherited file descriptors");
+    }
+
+    if (setuid(opts->uid))
+        fatal_errno("cannot set UID");
+
+    // Fail closed unless every UID and GID is the sandbox's and no supplementary group is left
+    uid_t ruid, euid, suid;
+    gid_t rgid, egid, sgid;
+    if (getresuid(&ruid, &euid, &suid) || getresgid(&rgid, &egid, &sgid) || getgroups(0, nullptr) != 0 ||
+        ruid != opts->uid || euid != opts->uid || suid != opts->uid ||
+        rgid != opts->uid || egid != opts->uid || sgid != opts->uid)
+        fatal("cannot verify the dropped UID and GID");
 
     execve(opts->bin_path.c_str(), opts->args.data(), opts->env.data());
     fatal("cannot run file: " + std::string(strerror(errno)));
