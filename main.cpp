@@ -1374,6 +1374,7 @@ int execute(const fs::path &bin, const std::vector<char *> &args, const std::vec
     close(tmp_fd);
     tmp_fd = -1;
 
+    int ns_fds[4] = {-1, -1, -1, -1};
     int sync_sv[2] = {-1, -1};
     if (!cgroup_name.empty() && socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sync_sv))
         fatal_errno("cannot create cgroup sync socketpair");
@@ -1473,6 +1474,14 @@ int execute(const fs::path &bin, const std::vector<char *> &args, const std::vec
             if (fchownat(cgroup_fd, "cgroup.kill", caller_uid, caller_gid, 0))
                 fatal_errno("cannot chown cgroup.kill");
 
+            // Pin the child's namespaces until the usage is saved, so their teardown at its exit is
+            // not billed to the command
+            static const char *ns_names[4] = {"mnt", "net", "ipc", "uts"};
+            for (int k = 0; k < 4; ++k) {
+                std::string ns_path = "/proc/" + std::to_string(pid) + "/ns/" + ns_names[k];
+                ns_fds[k] = open(ns_path.c_str(), O_RDONLY | O_CLOEXEC);
+            }
+
             if (send_byte(sync_sv[0], 'G') != 1 && errno != EPIPE && errno != ECONNRESET)
                 fatal_errno("cannot signal child go");
         }
@@ -1485,6 +1494,11 @@ int execute(const fs::path &bin, const std::vector<char *> &args, const std::vec
 
     if (!usage_stat_file.empty())
         save_usage_stat(usage_stat_file, cgroup_name);
+
+    for (int nfd : ns_fds) {
+        if (nfd >= 0)
+            close(nfd);
+    }
 
     clean();
 
