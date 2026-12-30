@@ -633,6 +633,7 @@ int execute(const fs::path &bin, const std::vector<char *> &args, const std::vec
     if (mem_limit && cgroup_name.empty())
         fatal("cannot set memory limit without cgroup name");
 
+    int ns_fds[4] = {-1, -1, -1, -1};
     int sync_sv[2] = {-1, -1};
     if (!cgroup_name.empty()) {
         sandbox_cgroup = create_cgroup(cgroup_name, cpu_set, mem_limit);
@@ -686,6 +687,15 @@ int execute(const fs::path &bin, const std::vector<char *> &args, const std::vec
             if (chown(kill_path.c_str(), caller_uid, caller_gid))
                 fatal_errno("cannot chown cgroup.kill");
 
+            // Pin child namespaces across waitpid() + save_usage_stat() so child
+            // do_exit() drops refcounts 2->1 instead of billing /proc unmount and
+            // mnt/net/ipc/uts namespace teardown to the user program's cpu.stat.
+            static const char *ns_names[4] = {"mnt", "net", "ipc", "uts"};
+            for (int k = 0; k < 4; ++k) {
+                std::string ns_path = "/proc/" + std::to_string(pid) + "/ns/" + ns_names[k];
+                ns_fds[k] = open(ns_path.c_str(), O_RDONLY | O_CLOEXEC);
+            }
+
             if (send_byte(sync_sv[0], 'G') != 1 && errno != EPIPE && errno != ECONNRESET)
                 fatal_errno("cannot signal child go");
         }
@@ -703,6 +713,11 @@ int execute(const fs::path &bin, const std::vector<char *> &args, const std::vec
 
     if (!usage_stat_file.empty())
         save_usage_stat(usage_stat_file, cgroup_name);
+
+    for (int nfd : ns_fds) {
+        if (nfd >= 0)
+            close(nfd);
+    }
 
     clean();
 
