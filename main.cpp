@@ -108,6 +108,7 @@ struct exe_opts {
     const std::string &tmp_mount_opts;
     const uint64_t fsize_max;
     const listener_opts &listener;
+    const int sync_fd;
 };
 
 static volatile sig_atomic_t got_signal = 0;
@@ -1125,6 +1126,22 @@ static void pass_listener(const listener_opts &l) {
     close(lfd);
 }
 
+static ssize_t send_byte(int fd, char b) {
+    ssize_t n;
+    do {
+        n = send(fd, &b, 1, MSG_NOSIGNAL);
+    } while (n == -1 && errno == EINTR);
+    return n;
+}
+
+static ssize_t recv_byte(int fd, char *b) {
+    ssize_t n;
+    do {
+        n = recv(fd, b, 1, 0);
+    } while (n == -1 && errno == EINTR);
+    return n;
+}
+
 static int _execute(void *arg) {
     auto *opts = static_cast<exe_opts *>(arg);
 
@@ -1170,6 +1187,19 @@ static int _execute(void *arg) {
         fatal_errno("cannot set hostname");
     if (setdomainname(sandbox_domain, sizeof(sandbox_domain) - 1))
         fatal_errno("cannot set domainname");
+
+    if (opts->sync_fd >= 0) {
+        if (send_byte(opts->sync_fd, 'R') != 1)
+            fatal_errno("cannot signal parent ready");
+
+        char sig = 0;
+        if (recv_byte(opts->sync_fd, &sig) != 1)
+            _exit(EXIT_FAILURE);
+        close(opts->sync_fd);
+
+        if (unshare(CLONE_NEWCGROUP))
+            fatal_errno("cannot unshare cgroup namespace");
+    }
 
     if (setgroups(0, nullptr))
         fatal_errno("cannot drop supplementary groups");
@@ -1342,7 +1372,11 @@ int execute(const fs::path &bin, const std::vector<char *> &args, const std::vec
     close(tmp_fd);
     tmp_fd = -1;
 
-    exe_opts opts{bin, args, env, exec_dir, uid, tmp_mount_opts, fsize_max, listener};
+    int sync_sv[2] = {-1, -1};
+    if (!cgroup_name.empty() && socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sync_sv))
+        fatal_errno("cannot create cgroup sync socketpair");
+
+    exe_opts opts{bin, args, env, exec_dir, uid, tmp_mount_opts, fsize_max, listener, sync_sv[1]};
 
     int cgroup_fd = -1;
     if (!cgroup_name.empty()) {
@@ -1357,17 +1391,12 @@ int execute(const fs::path &bin, const std::vector<char *> &args, const std::vec
                 fatal("cannot set cpu.max");
         }
 
-        // The cgroup's fd, from claim_cgroup, lets clone3(CLONE_INTO_CGROUP)
-        // place the child directly into it without the parent ever joining.
-        // Previously the parent was attached via cgroup_attach_task and then
-        // moved back to the root cgroup after clone(). Between the chown of
-        // cgroup.kill and the post-clone detach, the caller could write "1"
-        // to cgroup.kill and SIGKILL the parent too - SIGKILL bypasses
-        // atexit/clean(), leaving sandbox bind-mounts (/usr/lib, /lib,
-        // /usr/libexec) leaked under /tmp/<sandbox>/. A later cleanup that
-        // walked into one of those orphaned mounts deleted host /usr/lib.
-        // CLONE_INTO_CGROUP closes that race entirely: parent never enters
-        // the per-run cgroup, so cgroup.kill cannot reach it.
+        // The cgroup's fd, from claim_cgroup, is kept to attach the child once it has set up its
+        // filesystem, so that work is not billed to the command. The parent never joins the per-run
+        // cgroup: the caller could write "1" to cgroup.kill and SIGKILL the parent too - SIGKILL
+        // bypasses atexit/clean(), leaving sandbox bind-mounts (/usr/lib, /lib, /usr/libexec) leaked
+        // under /tmp/<sandbox>/. A later cleanup that walked into one of those orphaned mounts deleted
+        // host /usr/lib.
         //
         // libcgroup wrote the values by name: the name must still lead to the folder claimed or checked
         auto cgroup_path = fs::path("/sys/fs/cgroup") / cgroup_name;
@@ -1391,14 +1420,13 @@ int execute(const fs::path &bin, const std::vector<char *> &args, const std::vec
         fatal_errno("cannot handle SIGCHLD");
 
     // clone3() handles fork-style child stack via COW; no need for explicit
-    // mmap'd stack like clone() required.
+    // mmap'd stack like clone() required. The child joins the cgroup, and its cgroup namespace, after
+    // its filesystem setup.
     struct clone_args cl_args = {};
     cl_args.flags = static_cast<uint64_t>(static_cast<uint32_t>(flags)) & ~0xffULL;
     cl_args.exit_signal = static_cast<uint64_t>(flags) & 0xff;
-    if (cgroup_fd >= 0) {
-        cl_args.flags |= CLONE_INTO_CGROUP;
-        cl_args.cgroup = static_cast<uint64_t>(cgroup_fd);
-    }
+    if (cgroup_fd >= 0)
+        cl_args.flags &= ~static_cast<uint64_t>(CLONE_NEWCGROUP);
 
     // The child's root is a clone of the tree reached through sandbox_fd, with its mounts
     tree_fd = static_cast<int>(syscall(__NR_open_tree, sandbox_fd, "",
@@ -1412,22 +1440,43 @@ int execute(const fs::path &bin, const std::vector<char *> &args, const std::vec
     if (pid == 0) {
         // Child - never returns; either execs or _exit's
         is_child = true;
+        if (sync_sv[0] >= 0)
+            close(sync_sv[0]);
         _exit(_execute(&opts));
     }
 
-    if (cgroup_fd >= 0)
-        close(cgroup_fd);
     close(tree_fd);
     tree_fd = -1;
 
-    // Now safe to delegate cgroup.kill to the caller. The parent is NOT in
-    // the per-run cgroup, so writing "1" to cgroup.kill from outside will
-    // only kill the child (and its descendants) - the parent stays alive to
-    // run clean() and unmount bind-mounts.
-    if (!cgroup_name.empty()) {
-        auto kill_path = fs::path("/sys/fs/cgroup") / cgroup_name / "cgroup.kill";
-        if (chown(kill_path.c_str(), caller_uid, caller_gid))
-            fatal_errno("cannot chown cgroup.kill");
+    // The parent is NOT in the per-run cgroup, so writing "1" to cgroup.kill from outside will only
+    // kill the child (and its descendants) - the parent stays alive to run clean() and unmount
+    // bind-mounts.
+    if (cgroup_fd >= 0) {
+        close(sync_sv[1]);
+
+        char sig = 0;
+        ssize_t n = recv_byte(sync_sv[0], &sig);
+        if (n < 0)
+            fatal_errno("cannot receive child ready");
+
+        if (n == 1) {
+            int pfd = openat(cgroup_fd, "cgroup.procs", O_WRONLY | O_CLOEXEC);
+            if (pfd < 0)
+                fatal_errno("cannot open cgroup.procs");
+            std::string pid_str = std::to_string(pid) + "\n";
+            if (write(pfd, pid_str.data(), pid_str.size()) != static_cast<ssize_t>(pid_str.size()))
+                fatal_errno("cannot attach child to cgroup.procs");
+            close(pfd);
+
+            if (fchownat(cgroup_fd, "cgroup.kill", caller_uid, caller_gid, 0))
+                fatal_errno("cannot chown cgroup.kill");
+
+            if (send_byte(sync_sv[0], 'G') != 1 && errno != EPIPE && errno != ECONNRESET)
+                fatal_errno("cannot signal child go");
+        }
+
+        close(sync_sv[0]);
+        close(cgroup_fd);
     }
 
     int wstatus = wait_child(wake_pipe[0], stop_fifo);
